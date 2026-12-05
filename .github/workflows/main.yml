@@ -40,8 +40,12 @@ jobs:
         with:
           gradle-version: '7.6.4'
 
+
+      
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
 
       - name: Install Android build tools
         run: |
@@ -50,6 +54,7 @@ jobs:
             "build-tools;30.0.3" \
             "ndk;25.2.9519653" \
             "cmake;3.22.1"
+            
 
       - name: Install LECS Node.js dependencies
         working-directory: app/src/main/assets/nodejs-project
