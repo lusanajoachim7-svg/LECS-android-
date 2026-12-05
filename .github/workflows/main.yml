@@ -22,18 +22,19 @@ jobs:
     timeout-minutes: 60
 
     steps:
+
       # 1. Checkout repository
       - name: Checkout LECS source code
         uses: actions/checkout@v4
 
-      # 2. Java
+      # 2. Java 17
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      # 3. Gradle
+      # 3. Gradle 7.6.4
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -45,47 +46,50 @@ jobs:
         with:
           packages: 'platform-tools'
 
-      # 5. Android build tools
+      # 5. Install Android build tools
       - name: Install Android build tools
+        shell: bash
         run: |
           set -euo pipefail
+
           sdkmanager --install \
             "platforms;android-30" \
             "build-tools;30.0.3" \
             "ndk;25.2.9519653" \
             "cmake;3.22.1"
 
-      # 6. Detect or extract LECS project
-      - name: Locate or extract LECS project
+      # 6. Locate or extract LECS project
+      - name: Locate LECS project
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "Repository contents:"
-          ls -lah
-
           BUILD_FILE=$(find . \
             -type f \
             -path '*/app/build.gradle' \
-            -not -path '*/.gradle/*' \
+            -not -path '*/.git/*' \
             -print -quit)
 
           if [ -z "$BUILD_FILE" ]; then
-            echo "Android project not found. Searching for ZIP..."
+            echo "Searching for LECS ZIP..."
 
             ZIP_FILE=$(find . -type f \
-              -iname '*.zip' \
-              -not -path '*/.git/*' \
+              -iname 'lecs-android-standalone-fixed.zip' \
               -print -quit)
 
             if [ -z "$ZIP_FILE" ]; then
-              echo "ERROR: No Android project or ZIP found."
+              ZIP_FILE=$(find . -type f \
+                -iname '*.zip' \
+                -print -quit)
+            fi
+
+            if [ -z "$ZIP_FILE" ]; then
+              echo "ERROR: No LECS project or ZIP found."
               exit 1
             fi
 
-            echo "Extracting: $ZIP_FILE"
-
             mkdir -p "$RUNNER_TEMP/lecs-extracted"
+
             unzip -q "$ZIP_FILE" \
               -d "$RUNNER_TEMP/lecs-extracted"
 
@@ -96,35 +100,35 @@ jobs:
           fi
 
           if [ -z "$BUILD_FILE" ]; then
-            echo "ERROR: app/build.gradle not found after extraction."
+            echo "ERROR: app/build.gradle not found."
             exit 1
           fi
 
           ROOT=$(dirname "$(dirname "$BUILD_FILE")")
           ROOT=$(cd "$ROOT" && pwd)
 
-          echo "LECS project root: $ROOT"
           echo "LECS_ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "LECS project found: $ROOT"
 
-      # 7. Verify project structure
-      - name: Verify LECS project files
+      # 7. Verify project files
+      - name: Verify LECS project structure
         shell: bash
         run: |
           set -euo pipefail
           cd "$LECS_ROOT"
 
           REQUIRED_FILES=(
-            "build.gradle"
-            "settings.gradle"
-            "gradle.properties"
-            "app/build.gradle"
-            "app/CMakeLists.txt"
-            "app/src/main/AndroidManifest.xml"
-            "app/src/main/java/com/lecs/app/MainActivity.java"
-            "app/src/main/cpp/native-lib.cpp"
-            "app/src/main/assets/nodejs-project/package.json"
-            "app/src/main/assets/nodejs-project/server.js"
-            "app/src/main/assets/nodejs-project/main.js"
+            build.gradle
+            settings.gradle
+            gradle.properties
+            app/build.gradle
+            app/CMakeLists.txt
+            app/src/main/AndroidManifest.xml
+            app/src/main/java/com/lecs/app/MainActivity.java
+            app/src/main/cpp/native-lib.cpp
+            app/src/main/assets/nodejs-project/package.json
+            app/src/main/assets/nodejs-project/server.js
+            app/src/main/assets/nodejs-project/main.js
           )
 
           for FILE in "${REQUIRED_FILES[@]}"; do
@@ -135,7 +139,7 @@ jobs:
             echo "VERIFIED: $FILE"
           done
 
-          echo "Project structure verified."
+          echo "LECS source verification passed."
 
       # 8. Node.js
       - name: Set up Node.js
@@ -143,7 +147,7 @@ jobs:
         with:
           node-version: '18'
 
-      # 9. Install LECS dependencies
+      # 9. Install backend dependencies
       - name: Install LECS Node.js dependencies
         shell: bash
         run: |
@@ -155,17 +159,17 @@ jobs:
 
           npm install --omit=dev --no-audit --no-fund
 
-          echo "Checking required dependencies..."
-
           npm ls --omit=dev --depth=0
 
           test -d node_modules/express
           test -d node_modules/sql.js
           test -d node_modules/bcryptjs
+          test -d node_modules/cors
+          test -d node_modules/dotenv
 
           echo "Node.js dependencies verified."
 
-      # 10. Download Node.js Mobile runtime
+      # 10. Download official Node.js Mobile runtime
       - name: Download Node.js Mobile Android runtime
         shell: bash
         run: |
@@ -185,96 +189,109 @@ jobs:
             "$WORK/release.json" | head -n 1)
 
           if [ -z "$ASSET_URL" ] || [ "$ASSET_URL" = "null" ]; then
-            echo "ERROR: Android runtime ZIP not found."
+            echo "ERROR: Android runtime archive not found."
             jq -r '.assets[].name' "$WORK/release.json"
             exit 1
           fi
 
-          echo "Downloading runtime: $ASSET_URL"
-
+          echo "Downloading official runtime..."
           curl -fL "$ASSET_URL" \
             -o "$WORK/android.zip"
 
           unzip -q "$WORK/android.zip" \
             -d "$WORK/extracted"
 
-          mkdir -p "$LECS_ROOT/app/libnode/bin"
-          mkdir -p "$LECS_ROOT/app/libnode/include"
+          echo "Checking runtime archive..."
 
-          # Locate and copy each ABI separately
-          for ABI in armeabi-v7a arm64-v8a x86_64; do
-
-            LIB=$(find "$WORK/extracted" \
-              -type f \
-              -path "*/$ABI/libnode.so" \
-              -print -quit)
-
-            if [ -z "$LIB" ]; then
-              echo "ERROR: libnode.so missing for $ABI"
-              exit 1
-            fi
-
-            mkdir -p "$LECS_ROOT/app/libnode/bin/$ABI"
-
-            cp "$LIB" \
-              "$LECS_ROOT/app/libnode/bin/$ABI/libnode.so"
-
-            echo "Installed runtime for $ABI"
-          done
+          LIBNODE=$(find "$WORK/extracted" \
+            -type f \
+            -path '*/bin/arm64-v8a/libnode.so' \
+            -print -quit)
 
           HEADER=$(find "$WORK/extracted" \
             -type f \
             -path '*/include/node/node.h' \
             -print -quit)
 
-          if [ -z "$HEADER" ]; then
-            echo "ERROR: Node.js headers missing."
+          if [ -z "$LIBNODE" ] || [ -z "$HEADER" ]; then
+            echo "ERROR: Runtime archive structure is unexpected."
+            find "$WORK/extracted" -maxdepth 5 -type f | head -100
             exit 1
           fi
 
+          BIN_DIR=$(dirname "$(dirname "$LIBNODE")")
           INCLUDE_DIR=$(dirname "$(dirname "$HEADER")")
+
+          mkdir -p "$LECS_ROOT/app/libnode/bin"
+          mkdir -p "$LECS_ROOT/app/libnode/include"
+
+          cp -a "$BIN_DIR/." \
+            "$LECS_ROOT/app/libnode/bin/"
 
           cp -a "$INCLUDE_DIR/." \
             "$LECS_ROOT/app/libnode/include/"
 
-          test -f "$LECS_ROOT/app/libnode/include/node/node.h"
+          echo "Node.js runtime copied successfully."
 
-          echo "Node.js runtime installation verified."
-
-      # 11. Verify native libraries
-      - name: Verify Node.js runtime
+      # 11. Verify all native libraries
+      - name: Verify Node.js native libraries
         shell: bash
         run: |
           set -euo pipefail
 
-          for ABI in armeabi-v7a arm64-v8a x86_64; do
-            FILE="$LECS_ROOT/app/libnode/bin/$ABI/libnode.so"
+          cd "$LECS_ROOT"
 
-            test -s "$FILE"
-            file "$FILE"
+          for ABI in armeabi-v7a arm64-v8a x86_64; do
+            LIB="app/libnode/bin/$ABI/libnode.so"
+
+            if [ ! -s "$LIB" ]; then
+              echo "ERROR: Missing $LIB"
+              exit 1
+            fi
+
+            echo "VERIFIED: $LIB"
+            file "$LIB"
           done
 
-          test -f "$LECS_ROOT/app/libnode/include/node/node.h"
+          test -f app/libnode/include/node/node.h
 
-          echo "Native runtime verification passed."
+          echo "All native libraries verified."
 
-      # 12. Verify build environment
+      # 12. Verify build tools
       - name: Verify Android build environment
+        shell: bash
         run: |
           set -euo pipefail
 
+          echo "JAVA:"
           java -version
-          gradle --version
-          cmake --version
-          ndk-build --version
 
+          echo "GRADLE:"
+          gradle --version
+
+          echo "ANDROID SDK:"
           sdkmanager --list_installed
+
+          echo "NDK:"
+          NDK="$ANDROID_HOME/ndk/25.2.9519653"
+
+          test -x "$NDK/ndk-build"
+          "$NDK/ndk-build" --version
+
+          echo "CMAKE:"
+          CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+
+          test -x "$CMAKE"
+          "$CMAKE" --version
+
+          echo "ANDROID BUILD ENVIRONMENT VERIFIED."
 
       # 13. Build APK
       - name: Build LECS Debug APK
         shell: bash
         run: |
           set -euo pipefail
+
           cd "$LECS_ROOT"
 
           gradle --no-daemon --stacktrace \
@@ -293,15 +310,18 @@ jobs:
             exit 1
           fi
 
-          echo "LECS APK successfully generated:"
+          echo "LECS APK BUILD SUCCESSFUL"
           ls -lh "$APK"
+
+          "$ANDROID_HOME/build-tools/30.0.3/aapt" \
+            dump badging "$APK" | head -10
 
       # 15. Upload APK
       - name: Upload LECS Android APK
         uses: actions/upload-artifact@v4
         with:
           name: LECS-Android-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.LECS_ROOT }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
           
