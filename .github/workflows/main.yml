@@ -23,132 +23,260 @@ jobs:
   build:
     name: Build LECS Android APK
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
+      # 1. Download repository
       - name: Checkout LECS source code
         uses: actions/checkout@v4
 
+      # 2. Install Java
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
+      # 3. Install Gradle
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '7.6.4'
 
-
-      
+      # 4. Configure Android SDK
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools'
 
+      # 5. Install Android build requirements
       - name: Install Android build tools
         run: |
+          set -euo pipefail
+
           sdkmanager --install \
             "platforms;android-30" \
             "build-tools;30.0.3" \
             "ndk;25.2.9519653" \
             "cmake;3.22.1"
-            
 
-      - name: Install LECS Node.js dependencies
-        working-directory: app/src/main/assets/nodejs-project
+      # 6. Find actual LECS project root
+      - name: Detect LECS project directory
+        shell: bash
         run: |
+          set -euo pipefail
+
+          BUILD_FILE=$(find . \
+            -type f \
+            -path '*/app/build.gradle' \
+            -not -path '*/.gradle/*' \
+            -print -quit)
+
+          if [ -z "$BUILD_FILE" ]; then
+            echo "ERROR: app/build.gradle not found."
+            exit 1
+          fi
+
+          ROOT=$(dirname "$(dirname "$BUILD_FILE")")
+          ROOT=$(cd "$ROOT" && pwd)
+
+          echo "LECS project root: $ROOT"
+          echo "LECS_ROOT=$ROOT" >> "$GITHUB_ENV"
+
+      # 7. Verify repository structure
+      - name: Verify LECS project structure
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$LECS_ROOT"
+
+          echo "Checking LECS files..."
+
+          REQUIRED_FILES=(
+            "build.gradle"
+            "settings.gradle"
+            "gradle.properties"
+            "app/build.gradle"
+            "app/CMakeLists.txt"
+            "app/src/main/AndroidManifest.xml"
+            "app/src/main/java/com/lecs/app/MainActivity.java"
+            "app/src/main/cpp/native-lib.cpp"
+            "app/src/main/assets/nodejs-project/package.json"
+            "app/src/main/assets/nodejs-project/server.js"
+            "app/src/main/assets/nodejs-project/main.js"
+          )
+
+          for FILE in "${REQUIRED_FILES[@]}"; do
+            if [ ! -f "$FILE" ]; then
+              echo "MISSING FILE: $FILE"
+              exit 1
+            fi
+            echo "FOUND: $FILE"
+          done
+
+          echo "LECS structure verified."
+
+      # 8. Install Node.js
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: npm
+          cache-dependency-path: '**/app/src/main/assets/nodejs-project/package-lock.json'
+
+      # 9. Install LECS backend dependencies
+      - name: Install LECS Node.js dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NODE_DIR="$LECS_ROOT/app/src/main/assets/nodejs-project"
+
+          cd "$NODE_DIR"
+
+          test -f package.json
+          test -f server.js
+
           npm install --omit=dev --no-audit --no-fund
 
+          test -d node_modules/express
+          test -d node_modules/sql.js
+          test -d node_modules/bcryptjs
+
+          echo "LECS Node.js dependencies verified."
+
+      # 10. Download Android Node.js runtime
       - name: Download Node.js Mobile Android runtime
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p "$RUNNER_TEMP/node-runtime"
-          mkdir -p app/libnode/bin
-          mkdir -p app/libnode/include
+          WORK="$RUNNER_TEMP/node-runtime"
+          mkdir -p "$WORK/extracted"
 
           curl -fsSL \
             https://api.github.com/repos/nodejs-mobile/nodejs-mobile/releases/tags/v18.20.4 \
-            -o "$RUNNER_TEMP/release.json"
+            -o "$WORK/release.json"
 
           ASSET_URL=$(jq -r \
-            '.assets[] | select(.name | test("android.*\\.zip$"; "i")) | .browser_download_url' \
-            "$RUNNER_TEMP/release.json" | head -n 1)
+            '.assets[] |
+            select(.name == "nodejs-mobile-v18.20.4-android.zip") |
+            .browser_download_url' \
+            "$WORK/release.json")
 
           if [ -z "$ASSET_URL" ] || [ "$ASSET_URL" = "null" ]; then
-            echo "Android Node.js runtime download not found."
+            echo "ERROR: Android runtime asset not found."
             exit 1
           fi
 
           curl -fL "$ASSET_URL" \
-            -o "$RUNNER_TEMP/node-runtime/android.zip"
+            -o "$WORK/android.zip"
 
-          unzip -q "$RUNNER_TEMP/node-runtime/android.zip" \
-            -d "$RUNNER_TEMP/node-runtime/extracted"
+          unzip -q "$WORK/android.zip" \
+            -d "$WORK/extracted"
 
-          LIBNODE_FILE=$(find \
-            "$RUNNER_TEMP/node-runtime/extracted" \
-            -type f -name libnode.so | head -n 1)
+          LIBNODE=$(find "$WORK/extracted" \
+            -type f \
+            -path '*/bin/arm64-v8a/libnode.so' \
+            -print -quit)
 
-          HEADER_FILE=$(find \
-            "$RUNNER_TEMP/node-runtime/extracted" \
-            -type f -path '*/include/node/node.h' | head -n 1)
+          HEADER=$(find "$WORK/extracted" \
+            -type f \
+            -path '*/include/node/node.h' \
+            -print -quit)
 
-          if [ -z "$LIBNODE_FILE" ] || [ -z "$HEADER_FILE" ]; then
-            echo "Required Node.js runtime files are missing."
+          if [ -z "$LIBNODE" ] || [ -z "$HEADER" ]; then
+            echo "ERROR: Runtime binaries or headers missing."
             exit 1
           fi
 
-          BIN_DIR=$(dirname "$(dirname "$LIBNODE_FILE")")
-          INCLUDE_DIR=$(dirname "$(dirname "$HEADER_FILE")")
+          BIN_DIR=$(dirname "$(dirname "$LIBNODE")")
+          INCLUDE_DIR=$(dirname "$(dirname "$HEADER")")
 
-          cp -a "$BIN_DIR/." app/libnode/bin/
-          cp -a "$INCLUDE_DIR/." app/libnode/include/
+          mkdir -p "$LECS_ROOT/app/libnode/bin"
+          mkdir -p "$LECS_ROOT/app/libnode/include"
 
-          for abi in armeabi-v7a arm64-v8a x86_64; do
-            if [ ! -f "app/libnode/bin/$abi/libnode.so" ]; then
-              echo "Missing libnode.so for $abi"
+          cp -a "$BIN_DIR/." \
+            "$LECS_ROOT/app/libnode/bin/"
+
+          cp -a "$INCLUDE_DIR/." \
+            "$LECS_ROOT/app/libnode/include/"
+
+          echo "Node.js Mobile runtime downloaded."
+
+      # 11. Verify Node.js Android architectures
+      - name: Verify Node.js runtime architectures
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$LECS_ROOT"
+
+          for ABI in armeabi-v7a arm64-v8a x86_64; do
+            FILE="app/libnode/bin/$ABI/libnode.so"
+
+            if [ ! -s "$FILE" ]; then
+              echo "ERROR: Missing $FILE"
               exit 1
             fi
+
+            echo "VERIFIED: $FILE"
           done
 
           test -f app/libnode/include/node/node.h
 
-          echo "Node.js Android runtime installed successfully."
+          echo "All Node.js runtime files verified."
 
-      - name: Verify project files
+      # 12. Verify Android development tools
+      - name: Verify Android build environment
+        shell: bash
         run: |
-          test -f app/build.gradle
-          test -f app/CMakeLists.txt
-          test -f app/src/main/AndroidManifest.xml
-          test -f app/src/main/cpp/native-lib.cpp
-          test -f app/src/main/assets/nodejs-project/main.js
-          test -f app/libnode/include/node/node.h
+          set -euo pipefail
 
+          java -version
+          gradle --version
+          cmake --version
+          ndk-build --version
+
+          sdkmanager --list_installed
+
+          echo "Android build environment verified."
+
+      # 13. Build LECS APK
       - name: Build LECS Debug APK
+        shell: bash
         run: |
+          set -euo pipefail
+
+          cd "$LECS_ROOT"
+
           gradle --no-daemon --stacktrace \
             :app:assembleDebug
 
-      - name: Verify APK
+      # 14. Verify APK
+      - name: Verify LECS APK
+        shell: bash
         run: |
-          APK="app/build/outputs/apk/debug/app-debug.apk"
+          set -euo pipefail
 
-          if [ ! -f "$APK" ]; then
-            echo "APK build failed."
+          APK="$LECS_ROOT/app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -s "$APK" ]; then
+            echo "ERROR: APK was not generated."
             exit 1
           fi
 
+          echo "LECS APK BUILD SUCCESSFUL"
           ls -lh "$APK"
 
-      - name: Upload LECS APK
+      # 15. Upload APK
+      - name: Upload LECS Android APK
         uses: actions/upload-artifact@v4
         with:
           name: LECS-Android-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: '**/app/build/outputs/apk/debug/app-debug.apk'
           if-no-files-found: error
           retention-days: 30
+          
           
